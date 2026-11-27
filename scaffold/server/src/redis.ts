@@ -9,6 +9,7 @@ const RESET_EPOCH_KEY = 'sb:sys:reset_epoch';
 
 const COOLOFF_KEY = (ws: string) => `${APP_KEY_PREFIX}pigeon:cooloff:${ws}`;
 const BUCKET_KEY = (ws: string) => `${APP_KEY_PREFIX}pigeon:bucket:${ws}`;
+const INFLIGHT_KEY = (ws: string) => `${APP_KEY_PREFIX}pigeon:inflight:${ws}`;
 const OUTAGE_KEY = `${APP_KEY_PREFIX}pigeon:outage`;
 const OUTAGE_COUNT_KEY = `${APP_KEY_PREFIX}pigeon:503count`;
 
@@ -43,6 +44,14 @@ end
 
 local capacity = tonumber(ARGV[1])
 local ratePerSec = tonumber(ARGV[2])
+local lockToken = ARGV[3]
+local lockTtlMs = tonumber(ARGV[4])
+
+local acquired = redis.call('SET', KEYS[4], lockToken, 'NX', 'PX', lockTtlMs)
+if not acquired then
+  return {0, 50}
+end
+
 local data = redis.call('HMGET', KEYS[3], 'tokens', 'ts')
 local tokens = tonumber(data[1])
 local lastTs = tonumber(data[2])
@@ -57,6 +66,7 @@ else
 end
 
 if tokens < 1.0 then
+  redis.call('DEL', KEYS[4])
   redis.call('HMSET', KEYS[3], 'tokens', tostring(tokens), 'ts', tostring(lastTs))
   redis.call('PEXPIRE', KEYS[3], 60000)
   local waitMs = math.ceil(((1.0 - tokens) / ratePerSec) * 1000)
@@ -67,6 +77,13 @@ tokens = tokens - 1.0
 redis.call('HMSET', KEYS[3], 'tokens', tostring(tokens), 'ts', tostring(lastTs))
 redis.call('PEXPIRE', KEYS[3], 60000)
 return {1, 0}
+`;
+
+const RELEASE_INFLIGHT_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
 `;
 
 const RECORD_COOLOFF_LUA = `
@@ -213,24 +230,38 @@ export async function getLatestWorkspaceSeq(workspace: string): Promise<number> 
 }
 
 /**
- * Checks per-workspace Retry-After cooloff, shared outage window, and workspace token bucket.
+ * Checks per-workspace Retry-After cooloff, shared outage window, per-workspace in-flight mutex, and token bucket.
  */
-export async function acquireSendSlot(workspace: string): Promise<{ ok: true } | { ok: false; waitMs: number }> {
+export async function acquireSendSlot(
+  workspace: string,
+  lockToken: string
+): Promise<{ ok: true } | { ok: false; waitMs: number }> {
   const r = getRedis();
   const res = (await r.eval(
     ACQUIRE_SLOT_LUA,
-    3,
+    4,
     COOLOFF_KEY(workspace),
     OUTAGE_KEY,
     BUCKET_KEY(workspace),
+    INFLIGHT_KEY(workspace),
     String(BUCKET_CAPACITY),
-    String(BUCKET_REFILL_PER_SEC)
+    String(BUCKET_REFILL_PER_SEC),
+    lockToken,
+    '4500'
   )) as [number, number];
 
   if (Number(res[0]) === 1) {
     return { ok: true };
   }
   return { ok: false, waitMs: Math.max(50, Number(res[1]) || 250) };
+}
+
+/**
+ * Releases the per-workspace in-flight send lock if still owned by lockToken.
+ */
+export async function releaseSendSlot(workspace: string, lockToken: string): Promise<void> {
+  const r = getRedis();
+  await r.eval(RELEASE_INFLIGHT_LUA, 1, INFLIGHT_KEY(workspace), lockToken);
 }
 
 /**
