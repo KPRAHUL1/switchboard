@@ -6,7 +6,7 @@ import { sendViaPigeon } from './client.js';
 
 const INSTANCE_ID = randomUUID();
 const WORKER_CONCURRENCY = 4;
-const LOCK_TTL_MS = 12_000;
+const LOCK_TTL_MS = 8_000;
 const IDLE_POLL_MS = 400;
 
 let running = false;
@@ -72,7 +72,7 @@ async function processOneJob(slotId: number): Promise<'processed' | 'deferred' |
     return 'processed';
   }
 
-  const epoch = getResetEpoch();
+  const epoch = await getResetEpoch();
   const slot = await acquireSendSlot(job.workspace);
   if (!slot.ok) {
     const deferUntil = new Date(Date.now() + slot.waitMs);
@@ -80,6 +80,17 @@ async function processOneJob(slotId: number): Promise<'processed' | 'deferred' |
       { _id: job._id },
       { $set: { nextAttemptAt: deferUntil, lockedUntil: null, lockedBy: null, updatedAt: new Date() } }
     );
+    if (slot.waitMs >= 300) {
+      await outboundMessages.updateMany(
+        {
+          workspace: job.workspace,
+          dispatched: false,
+          lockedUntil: null,
+          nextAttemptAt: { $lt: deferUntil },
+        },
+        { $set: { nextAttemptAt: deferUntil } }
+      );
+    }
     return 'deferred';
   }
 
@@ -90,7 +101,7 @@ async function processOneJob(slotId: number): Promise<'processed' | 'deferred' |
     clientRef: job.clientRef,
   });
 
-  if (epoch !== getResetEpoch()) {
+  if ((await getResetEpoch()) !== epoch) {
     return 'processed';
   }
 

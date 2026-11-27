@@ -1,11 +1,9 @@
 import { config, isKnownWorkspace } from '../config.js';
 import { getCollections, resetAppDataMongo, STATUS_RANK, type OutboundStatus } from '../db.js';
-import { publishWorkspaceEvent, resetAppDataRedis } from '../redis.js';
+import { bumpResetEpoch, getClusterResetEpoch, publishWorkspaceEvent, resetAppDataRedis } from '../redis.js';
 
-let resetEpoch = 0;
-
-export function getResetEpoch(): number {
-  return resetEpoch;
+export async function getResetEpoch(): Promise<number> {
+  return getClusterResetEpoch();
 }
 
 function isDuplicateKeyError(err: unknown): boolean {
@@ -443,6 +441,6 @@ export async function buildSnapshot(): Promise<SnapshotResponse> {
  * Resets all application data in MongoDB and Redis while preserving sessions.
  */
 export async function resetAllAppData(): Promise<void> {
-  resetEpoch++;
+  await bumpResetEpoch();
   await Promise.all([resetAppDataMongo(), resetAppDataRedis()]);
 }

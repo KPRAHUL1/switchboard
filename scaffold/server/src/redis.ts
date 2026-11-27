@@ -5,6 +5,7 @@ import type { WorkspaceMembership } from './db.js';
 const APP_KEY_PREFIX = 'sb:app:';
 const SESSION_KEY_PREFIX = 'sb:sess:';
 const OIDC_TX_PREFIX = 'sb:oidc:tx:';
+const RESET_EPOCH_KEY = 'sb:sys:reset_epoch';
 
 const COOLOFF_KEY = (ws: string) => `${APP_KEY_PREFIX}pigeon:cooloff:${ws}`;
 const BUCKET_KEY = (ws: string) => `${APP_KEY_PREFIX}pigeon:bucket:${ws}`;
@@ -16,8 +17,8 @@ const WS_LOG_KEY = (ws: string) => `${APP_KEY_PREFIX}ws:log:${ws}`;
 const WS_CHANNEL_PREFIX = `${APP_KEY_PREFIX}ws:ch:`;
 const WS_CHANNEL = (ws: string) => `${WS_CHANNEL_PREFIX}${ws}`;
 
-// Slightly below Pigeon's 8-burst / 4-per-second limit so normal traffic never hits 429.
-const BUCKET_CAPACITY = 6;
+// Safely below Pigeon's 8-burst / 4-per-second limit across all server instances.
+const BUCKET_CAPACITY = 5;
 const BUCKET_REFILL_PER_SEC = 3.5;
 
 const ACQUIRE_SLOT_LUA = `
@@ -298,6 +299,23 @@ export async function getCachedSession(sid: string): Promise<CachedSession | nul
 export async function deleteCachedSession(sid: string): Promise<void> {
   const r = getRedis();
   await r.del(`${SESSION_KEY_PREFIX}${sid}`);
+}
+
+/**
+ * Increments and returns the cluster-wide reset epoch stored in Redis.
+ */
+export async function bumpResetEpoch(): Promise<number> {
+  const r = getRedis();
+  return r.incr(RESET_EPOCH_KEY);
+}
+
+/**
+ * Reads the current cluster-wide reset epoch stored in Redis.
+ */
+export async function getClusterResetEpoch(): Promise<number> {
+  const r = getRedis();
+  const val = await r.get(RESET_EPOCH_KEY);
+  return val ? Number(val) || 0 : 0;
 }
 
 /**
