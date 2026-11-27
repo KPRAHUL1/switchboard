@@ -10,6 +10,21 @@ export const STATUS_RANK: Record<OutboundStatus, number> = {
   failed: 3,
 };
 
+export interface WorkspaceMembership {
+  id: string;
+  role: 'admin' | 'agent' | string;
+}
+
+export interface SessionDoc {
+  _id: string;
+  sub: string;
+  name?: string;
+  email?: string;
+  workspaces: WorkspaceMembership[];
+  createdAt: Date;
+  expiresAt: Date;
+}
+
 export interface ConversationDoc {
   _id?: ObjectId;
   workspace: string;
@@ -58,6 +73,14 @@ export interface WebhookEventDoc {
   receivedAt: Date;
 }
 
+export interface WsEventDoc {
+  _id?: ObjectId;
+  workspace: string;
+  seq: number;
+  frame: string;
+  createdAt: Date;
+}
+
 let client: MongoClient | undefined;
 let indexesPromise: Promise<void> | undefined;
 
@@ -73,10 +96,12 @@ export async function getDb(): Promise<Db> {
 }
 
 export interface Collections {
+  sessions: Collection<SessionDoc>;
   conversations: Collection<ConversationDoc>;
   inboundMessages: Collection<InboundMessageDoc>;
   outboundMessages: Collection<OutboundMessageDoc>;
   webhookEvents: Collection<WebhookEventDoc>;
+  wsEvents: Collection<WsEventDoc>;
 }
 
 /**
@@ -92,15 +117,20 @@ export async function getCollections(): Promise<Collections> {
   }
   await indexesPromise;
   return {
+    sessions: db.collection<SessionDoc>('sessions'),
     conversations: db.collection<ConversationDoc>('conversations'),
     inboundMessages: db.collection<InboundMessageDoc>('inbound_messages'),
     outboundMessages: db.collection<OutboundMessageDoc>('outbound_messages'),
     webhookEvents: db.collection<WebhookEventDoc>('webhook_events'),
+    wsEvents: db.collection<WsEventDoc>('ws_events'),
   };
 }
 
 async function ensureIndexes(db: Db): Promise<void> {
   await Promise.all([
+    db.collection('sessions').createIndexes([
+      { key: { expiresAt: 1 }, expireAfterSeconds: 0 },
+    ]),
     db.collection('conversations').createIndexes([
       { key: { workspace: 1, contact: 1 }, unique: true },
       { key: { workspace: 1, updatedAt: -1 } },
@@ -114,6 +144,9 @@ async function ensureIndexes(db: Db): Promise<void> {
       { key: { workspace: 1, pigeonMessageId: 1 } },
       { key: { dispatched: 1, nextAttemptAt: 1, lockedUntil: 1 } },
     ]),
+    db.collection('ws_events').createIndexes([
+      { key: { workspace: 1, seq: 1 }, unique: true },
+    ]),
   ]);
 }
 
@@ -121,12 +154,13 @@ async function ensureIndexes(db: Db): Promise<void> {
  * Deletes all application data in MongoDB while preserving sessions and indexes.
  */
 export async function resetAppDataMongo(): Promise<void> {
-  const { conversations, inboundMessages, outboundMessages, webhookEvents } = await getCollections();
+  const { conversations, inboundMessages, outboundMessages, webhookEvents, wsEvents } = await getCollections();
   await Promise.all([
     conversations.deleteMany({}),
     inboundMessages.deleteMany({}),
     outboundMessages.deleteMany({}),
     webhookEvents.deleteMany({}),
+    wsEvents.deleteMany({}),
   ]);
 }
 

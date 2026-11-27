@@ -1,11 +1,20 @@
 import { Redis } from 'ioredis';
 import { config } from './config.js';
+import type { WorkspaceMembership } from './db.js';
 
 const APP_KEY_PREFIX = 'sb:app:';
+const SESSION_KEY_PREFIX = 'sb:sess:';
+const OIDC_TX_PREFIX = 'sb:oidc:tx:';
+
 const COOLOFF_KEY = (ws: string) => `${APP_KEY_PREFIX}pigeon:cooloff:${ws}`;
 const BUCKET_KEY = (ws: string) => `${APP_KEY_PREFIX}pigeon:bucket:${ws}`;
 const OUTAGE_KEY = `${APP_KEY_PREFIX}pigeon:outage`;
 const OUTAGE_COUNT_KEY = `${APP_KEY_PREFIX}pigeon:503count`;
+
+const WS_SEQ_KEY = (ws: string) => `${APP_KEY_PREFIX}ws:seq:${ws}`;
+const WS_LOG_KEY = (ws: string) => `${APP_KEY_PREFIX}ws:log:${ws}`;
+const WS_CHANNEL_PREFIX = `${APP_KEY_PREFIX}ws:ch:`;
+const WS_CHANNEL = (ws: string) => `${WS_CHANNEL_PREFIX}${ws}`;
 
 // Slightly below Pigeon's 8-burst / 4-per-second limit so normal traffic never hits 429.
 const BUCKET_CAPACITY = 6;
@@ -91,14 +100,106 @@ end
 return 0
 `;
 
+// Atomically increments workspace seq, appends the frame to the replay sorted set,
+// and publishes it on the workspace pub/sub channel in exact seq order.
+const PUBLISH_WS_EVENT_LUA = `
+local seq = redis.call('INCR', KEYS[1])
+local frame = string.sub(ARGV[1], 1, -2) .. ',"seq":' .. seq .. '}'
+redis.call('ZADD', KEYS[2], seq, frame)
+local count = redis.call('ZCARD', KEYS[2])
+if count > 10000 then
+  redis.call('ZREMRANGEBYRANK', KEYS[2], 0, count - 10001)
+end
+redis.call('PUBLISH', KEYS[3], frame)
+return {seq, frame}
+`;
+
 let redis: Redis | undefined;
+let subscriber: Redis | undefined;
+let subscriberReady: Promise<void> | undefined;
+const workspaceListeners = new Map<string, Set<(frame: string, seq: number) => void>>();
 
 /**
- * Connects to Redis on first use and returns the shared ioredis client.
+ * Connects to Redis on first use and returns the shared ioredis command client.
  */
 export function getRedis(): Redis {
   if (!redis) redis = new Redis(config.redisUrl, { lazyConnect: false, maxRetriesPerRequest: 2 });
   return redis;
+}
+
+/**
+ * Initializes a single dedicated Redis Pub/Sub subscriber for workspace event fan-out.
+ */
+export async function ensureWsSubscriber(): Promise<void> {
+  if (!subscriber) {
+    subscriber = new Redis(config.redisUrl, { lazyConnect: false, maxRetriesPerRequest: null });
+    subscriber.on('pmessage', (_pattern, channel, message) => {
+      const workspace = channel.slice(WS_CHANNEL_PREFIX.length);
+      const listeners = workspaceListeners.get(workspace);
+      if (!listeners || listeners.size === 0) return;
+      let seq = 0;
+      try {
+        const parsed = JSON.parse(message) as { seq?: number };
+        if (typeof parsed.seq === 'number') seq = parsed.seq;
+      } catch {
+        return;
+      }
+      for (const listener of listeners) {
+        listener(message, seq);
+      }
+    });
+    subscriberReady = subscriber.psubscribe(`${WS_CHANNEL_PREFIX}*`).then(() => undefined);
+  }
+  await subscriberReady;
+}
+
+/**
+ * Registers an in-process listener for live workspace WebSocket frames arriving via Redis Pub/Sub.
+ */
+export function addWorkspaceListener(
+  workspace: string,
+  listener: (frame: string, seq: number) => void
+): () => void {
+  let set = workspaceListeners.get(workspace);
+  if (!set) {
+    set = new Set();
+    workspaceListeners.set(workspace, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = workspaceListeners.get(workspace);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) workspaceListeners.delete(workspace);
+  };
+}
+
+/**
+ * Atomically allocates a monotonic per-workspace seq, buffers the frame, and publishes it to all instances.
+ */
+export async function publishWorkspaceEvent(
+  workspace: string,
+  payloadWithoutSeq: Record<string, unknown>
+): Promise<{ seq: number; frame: string }> {
+  const r = getRedis();
+  const baseJson = JSON.stringify(payloadWithoutSeq);
+  const res = (await r.eval(
+    PUBLISH_WS_EVENT_LUA,
+    3,
+    WS_SEQ_KEY(workspace),
+    WS_LOG_KEY(workspace),
+    WS_CHANNEL(workspace),
+    baseJson
+  )) as [number, string];
+  return { seq: Number(res[0]), frame: String(res[1]) };
+}
+
+/**
+ * Reads buffered frames for a workspace with seq > afterSeq from Redis in ascending order.
+ */
+export async function getBufferedWorkspaceFramesAfter(workspace: string, afterSeq: number): Promise<string[]> {
+  const r = getRedis();
+  return r.zrangebyscore(WS_LOG_KEY(workspace), `(${afterSeq}`, '+inf');
 }
 
 /**
@@ -147,8 +248,60 @@ export async function clearPigeonOutage(): Promise<void> {
   await r.del(OUTAGE_COUNT_KEY, OUTAGE_KEY);
 }
 
+export interface OidcTx {
+  codeVerifier: string;
+  nonce: string;
+  cookieToken: string;
+}
+
+export async function saveOidcTx(state: string, tx: OidcTx): Promise<void> {
+  const r = getRedis();
+  await r.set(`${OIDC_TX_PREFIX}${state}`, JSON.stringify(tx), 'EX', 600);
+}
+
+export async function consumeOidcTx(state: string): Promise<OidcTx | null> {
+  const r = getRedis();
+  const key = `${OIDC_TX_PREFIX}${state}`;
+  const raw = await r.getdel(key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as OidcTx;
+  } catch {
+    return null;
+  }
+}
+
+export interface CachedSession {
+  sub: string;
+  name?: string;
+  email?: string;
+  workspaces: WorkspaceMembership[];
+  expiresAtMs: number;
+}
+
+export async function cacheSession(sid: string, session: CachedSession, ttlSec: number): Promise<void> {
+  const r = getRedis();
+  await r.set(`${SESSION_KEY_PREFIX}${sid}`, JSON.stringify(session), 'EX', Math.max(1, ttlSec));
+}
+
+export async function getCachedSession(sid: string): Promise<CachedSession | null> {
+  const r = getRedis();
+  const raw = await r.get(`${SESSION_KEY_PREFIX}${sid}`);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as CachedSession;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteCachedSession(sid: string): Promise<void> {
+  const r = getRedis();
+  await r.del(`${SESSION_KEY_PREFIX}${sid}`);
+}
+
 /**
- * Deletes all application keys in Redis (sb:app:*) while preserving session keys.
+ * Deletes all application keys in Redis (sb:app:*) while preserving session and OIDC keys.
  */
 export async function resetAppDataRedis(): Promise<void> {
   const r = getRedis();
@@ -163,8 +316,11 @@ export async function resetAppDataRedis(): Promise<void> {
 }
 
 export async function closeRedis(): Promise<void> {
-  if (redis) {
-    await redis.quit();
-    redis = undefined;
-  }
+  await Promise.allSettled([
+    redis ? redis.quit() : Promise.resolve(),
+    subscriber ? subscriber.quit() : Promise.resolve(),
+  ]);
+  redis = undefined;
+  subscriber = undefined;
+  subscriberReady = undefined;
 }
