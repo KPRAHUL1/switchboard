@@ -36,3 +36,11 @@ export const config = {
     webhookSecret: env('PAYBOX_WEBHOOK_SECRET', 'whsec_paybox_dev'),
   },
 };
+
+export function isKnownWorkspace(workspace: string): boolean {
+  return Object.prototype.hasOwnProperty.call(config.pigeon.apiKeys, workspace);
+}
+
+export function getPigeonApiKey(workspace: string): string | undefined {
+  return isKnownWorkspace(workspace) ? config.pigeon.apiKeys[workspace] : undefined;
+}
