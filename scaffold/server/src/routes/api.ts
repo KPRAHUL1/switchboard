@@ -59,13 +59,13 @@ export function createApiRouter(): Router {
 
       const limit = req.query.limit ? Number(req.query.limit) : undefined;
       const offset = req.query.offset ? Number(req.query.offset) : undefined;
-      const conversations = await listConversations({
+      const page = await listConversations({
         workspace,
         limit: Number.isFinite(limit) ? limit : undefined,
         offset: Number.isFinite(offset) ? offset : undefined,
       });
 
-      res.status(200).json({ workspace, conversations });
+      res.status(200).json({ workspace, ...page });
     } catch (err) {
       next(err);
     }
@@ -141,7 +141,13 @@ export function createApiRouter(): Router {
 
       await enqueueReply({ workspace, contact, text, clientRef });
       wakeOutboundWorker();
-      res.status(202).json({ ok: true, client_ref: clientRef, status: 'queued' });
+      res.status(202).json({
+        ok: true,
+        client_ref: clientRef,
+        status: 'queued',
+        text,
+        timestamp: new Date().toISOString(),
+      });
     } catch (err) {
       next(err);
     }

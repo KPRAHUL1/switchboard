@@ -204,6 +204,15 @@ export async function getBufferedWorkspaceFramesAfter(workspace: string, afterSe
 }
 
 /**
+ * Returns the latest allocated WebSocket seq for a workspace (0 if none yet).
+ */
+export async function getLatestWorkspaceSeq(workspace: string): Promise<number> {
+  const r = getRedis();
+  const val = await r.get(WS_SEQ_KEY(workspace));
+  return val ? Number(val) || 0 : 0;
+}
+
+/**
  * Checks per-workspace Retry-After cooloff, shared outage window, and workspace token bucket.
  */
 export async function acquireSendSlot(workspace: string): Promise<{ ok: true } | { ok: false; waitMs: number }> {

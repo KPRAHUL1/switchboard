@@ -1,6 +1,12 @@
 import { config, isKnownWorkspace } from '../config.js';
 import { getCollections, resetAppDataMongo, STATUS_RANK, type OutboundStatus } from '../db.js';
-import { bumpResetEpoch, getClusterResetEpoch, publishWorkspaceEvent, resetAppDataRedis } from '../redis.js';
+import {
+  bumpResetEpoch,
+  getClusterResetEpoch,
+  getLatestWorkspaceSeq,
+  publishWorkspaceEvent,
+  resetAppDataRedis,
+} from '../redis.js';
 
 export async function getResetEpoch(): Promise<number> {
   return getClusterResetEpoch();
@@ -151,6 +157,8 @@ export async function enqueueReply(params: {
       contact: params.contact,
       client_ref: params.clientRef,
       status: 'queued',
+      text: params.text,
+      timestamp: now.toISOString(),
     });
 
     return { created: true };
@@ -292,25 +300,72 @@ export async function listConversations(params: {
   limit?: number;
   offset?: number;
 }) {
-  const { conversations } = await getCollections();
+  const { conversations, inboundMessages, outboundMessages } = await getCollections();
   const limit = Math.min(100, Math.max(1, params.limit ?? 50));
   const offset = Math.max(0, params.offset ?? 0);
 
-  const docs = await conversations
-    .find({ workspace: params.workspace })
-    .sort({ updatedAt: -1, contact: 1 })
-    .skip(offset)
-    .limit(limit)
-    .toArray();
+  const [docs, seq] = await Promise.all([
+    conversations
+      .find({ workspace: params.workspace })
+      .sort({ updatedAt: -1, contact: 1 })
+      .skip(offset)
+      .limit(limit + 1)
+      .toArray(),
+    getLatestWorkspaceSeq(params.workspace),
+  ]);
 
-  return docs.map((d) => ({
-    workspace: d.workspace,
-    contact: d.contact,
-    assignee: d.assignee,
-    status: d.status,
-    createdAt: d.createdAt.toISOString(),
-    updatedAt: d.updatedAt.toISOString(),
-  }));
+  const hasMore = docs.length > limit;
+  const page = hasMore ? docs.slice(0, limit) : docs;
+  const contacts = page.map((d) => d.contact);
+
+  const [latestInbound, latestOutbound] =
+    contacts.length > 0
+      ? await Promise.all([
+          inboundMessages
+            .aggregate<{ _id: string; text: string; occurredAtMs: number }>([
+              { $match: { workspace: params.workspace, contact: { $in: contacts } } },
+              { $sort: { occurredAtMs: -1, messageId: -1 } },
+              { $group: { _id: '$contact', text: { $first: '$text' }, occurredAtMs: { $first: '$occurredAtMs' } } },
+            ])
+            .toArray(),
+          outboundMessages
+            .aggregate<{ _id: string; text: string; createdAt: Date }>([
+              { $match: { workspace: params.workspace, contact: { $in: contacts } } },
+              { $sort: { createdAt: -1, clientRef: -1 } },
+              { $group: { _id: '$contact', text: { $first: '$text' }, createdAt: { $first: '$createdAt' } } },
+            ])
+            .toArray(),
+        ])
+      : [[], []];
+
+  const inMap = new Map(latestInbound.map((m) => [m._id, m]));
+  const outMap = new Map(latestOutbound.map((m) => [m._id, m]));
+
+  return {
+    seq,
+    hasMore,
+    conversations: page.map((d) => {
+      const inM = inMap.get(d.contact);
+      const outM = outMap.get(d.contact);
+      let lastMessage = '';
+      if (inM && outM) {
+        lastMessage = inM.occurredAtMs >= outM.createdAt.getTime() ? inM.text : outM.text;
+      } else if (inM) {
+        lastMessage = inM.text;
+      } else if (outM) {
+        lastMessage = outM.text;
+      }
+      return {
+        workspace: d.workspace,
+        contact: d.contact,
+        assignee: d.assignee,
+        status: d.status,
+        lastMessage,
+        createdAt: d.createdAt.toISOString(),
+        updatedAt: d.updatedAt.toISOString(),
+      };
+    }),
+  };
 }
 
 /**
@@ -377,7 +432,16 @@ export async function setConversationStatus(params: {
     { workspace: params.workspace, contact: params.contact },
     { $set: { status: params.status, updatedAt: new Date() } }
   );
-  return res.matchedCount > 0;
+  if (res.matchedCount > 0) {
+    await emitWorkspaceEvent(params.workspace, {
+      type: 'conversation.status',
+      workspace: params.workspace,
+      contact: params.contact,
+      status: params.status,
+    });
+    return true;
+  }
+  return false;
 }
 
 export interface SnapshotResponse {
